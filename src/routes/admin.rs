@@ -18,13 +18,15 @@ use tokio::fs;
 
 // internal
 use crate::{
+    csrf,
     db::{
         models::User,
         oauth_queries::{
             add_redirect_uri, create_client, delete_client, get_all_clients, revoke_all_tokens_for_user, update_client_notification_settings,
         },
         queries::{
-            delete_sessions_for_user, delete_user, get_all_users, issue_password_reset, set_user_role,
+            count_admins, delete_sessions_for_user, delete_user, get_all_users, get_user_by_id,
+            issue_password_reset, set_user_role,
         },
     },
     error::{AppError, AppErrorResponse},
@@ -33,7 +35,7 @@ use crate::{
     AppState,
     session::{clear_cookies, Session},
     routes::avatar::AVATAR_DIR,
-    helpers::get_user_ctx,
+    helpers::{get_user_ctx, base_url_from_headers},
 };
 
 #[derive(serde::Serialize)]
@@ -68,51 +70,63 @@ impl TemplateUser {
 
 #[derive(Deserialize)]
 pub struct SetRoleForm {
-    pub user_id: String,
-    pub role:    String,
+    pub user_id:    String,
+    pub role:       String,
+    pub csrf_token: String,
 }
 
 #[derive(Deserialize)]
 pub struct ResetForm {
-    pub user_id: String,
+    pub user_id:    String,
+    pub csrf_token: String,
 }
 
 #[derive(Deserialize)]
 pub struct CreateClientForm {
     pub name:         String,
     pub redirect_uri: String,
+    pub csrf_token:   String,
 }
 
 #[derive(Deserialize)]
 pub struct DeleteClientForm {
-    pub client_id: String,
+    pub client_id:  String,
+    pub csrf_token: String,
 }
 
 #[derive(Deserialize)]
 pub struct ClientNotificationSettingsForm {
-    pub client_id: String,
-    pub base_url: String,
+    pub client_id:             String,
+    pub base_url:              String,
     pub notifications_enabled: Option<String>,
+    pub csrf_token:            String,
 }
 
 #[derive(Deserialize)]
 pub struct ForceDeleteForm {
-    pub user_id: String,
+    pub user_id:    String,
+    pub csrf_token: String,
 }
 
-fn base_url_from_request(headers: &HeaderMap) -> String {
-    let host = headers
-        .get("host")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("localhost");
-    let scheme = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("http");
-    format!("{}://{}", scheme, host)
+fn valid_redirect_uri(uri: &str) -> bool {
+    let uri = uri.trim();
+    if uri.is_empty()
+        || uri.len() > 2048
+        || uri.contains('#')
+        || uri.contains('*')
+        || uri.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+    uri.starts_with("https://")
+        || uri.starts_with("http://localhost")
+        || uri.starts_with("http://127.0.0.1")
 }
 
-async fn build_ctx(state: &Arc<AppState>) -> Result<Context, AppErrorResponse> {
+async fn build_ctx(
+    state:   &Arc<AppState>,
+    session: &Session,
+) -> Result<Context, AppErrorResponse> {
     let all_users = get_all_users(&state.pool)
         .await
         .map_err(|e| AppErrorResponse(Arc::clone(state), e))?;
@@ -125,6 +139,8 @@ async fn build_ctx(state: &Arc<AppState>) -> Result<Context, AppErrorResponse> {
         "id":         c.id.to_string(),
         "name":       c.name,
         "created_at": c.created_at.to_rfc3339(),
+        "base_url":   c.base_url,
+        "notifications_enabled": c.notifications_enabled,
     })).collect();
 
     let deleted_id = state.roles.id_for_name("deleted").unwrap_or_default();
@@ -157,6 +173,7 @@ async fn build_ctx(state: &Arc<AppState>) -> Result<Context, AppErrorResponse> {
     ctx.insert("banned",  &banned);
     ctx.insert("deleted", &deleted);
     ctx.insert("clients", &clients);
+    ctx.insert("csrf_token", &csrf::token(session));
     Ok(ctx)
 }
 
@@ -168,12 +185,25 @@ fn resolve_role_id(state: &Arc<AppState>, role_name: &str) -> Option<Uuid> {
     state.roles.id_for_name(role_name)
 }
 
+async fn admin_error(
+    state:   &Arc<AppState>,
+    session: &Session,
+    message: &str,
+) -> Result<Response, AppErrorResponse> {
+    let mut ctx = build_ctx(state, session).await?;
+    get_user_ctx(&state.pool, &state.roles, session, &mut ctx).await;
+    ctx.insert("error", message);
+    render(&state.tera, "admin.html", &mut ctx, Instant::now())
+        .map(|html| Html(html).into_response())
+        .map_err(|e| AppErrorResponse(Arc::clone(state), e))
+}
+
 pub async fn render_admin(
     session:      Session,
     State(state): State<Arc<AppState>>,
 ) -> Result<Html<String>, AppErrorResponse> {
     let start   = Instant::now();
-    let mut ctx = build_ctx(&state).await?;
+    let mut ctx = build_ctx(&state, &session).await?;
     get_user_ctx(&state.pool, &state.roles, &session, &mut ctx).await;
     render(&state.tera, "admin.html", &mut ctx, start)
         .map(Html)
@@ -185,41 +215,54 @@ pub async fn handle_set_role(
     State(state): State<Arc<AppState>>,
     Form(form):   Form<SetRoleForm>,
 ) -> Result<Response, AppErrorResponse> {
+    if !csrf::valid(&session, &form.csrf_token) {
+        return Err(AppErrorResponse(Arc::clone(&state), AppError::Forbidden));
+    }
+
     let user_id = match form.user_id.parse::<Uuid>() {
         Ok(id) => id,
-        Err(_) => {
-            let mut ctx = build_ctx(&state).await?;
-            get_user_ctx(&state.pool, &state.roles, &session, &mut ctx).await;
-            ctx.insert("error", "Invalid user ID.");
-            return render(&state.tera, "admin.html", &mut ctx, Instant::now())
-                .map(|html| Html(html).into_response())
-                .map_err(|e| AppErrorResponse(Arc::clone(&state), e));
-        }
+        Err(_) => return admin_error(&state, &session, "Invalid user ID.").await,
     };
 
     let role_id = match resolve_role_id(&state, &form.role) {
         Some(id) => id,
-        None     => {
-            let mut ctx = build_ctx(&state).await?;
-            get_user_ctx(&state.pool, &state.roles, &session, &mut ctx).await;
-            ctx.insert("error", "Invalid role.");
-            return render(&state.tera, "admin.html", &mut ctx, Instant::now())
-                .map(|html| Html(html).into_response())
-                .map_err(|e| AppErrorResponse(Arc::clone(&state), e));
-        }
+        None     => return admin_error(&state, &session, "Invalid role.").await,
     };
+
+    let target = get_user_by_id(&state.pool, user_id)
+        .await
+        .map_err(|e| AppErrorResponse(Arc::clone(&state), e))?;
+
+    let Some(target) = target else {
+        return admin_error(&state, &session, "Invalid user ID.").await;
+    };
+
+    let target_is_admin = state.roles.has_by_id(&target.role, "access_admin");
+    let new_is_admin    = state.roles.has_by_id(&role_id, "access_admin");
+
+    if target_is_admin && !new_is_admin {
+        let admins = count_admins(&state.pool)
+            .await
+            .map_err(|e| AppErrorResponse(Arc::clone(&state), e))?;
+        if admins <= 1 {
+            return admin_error(&state, &session, "Cannot demote the last administrator.").await;
+        }
+    }
 
     set_user_role(&state.pool, user_id, role_id)
         .await
         .map_err(|e| AppErrorResponse(Arc::clone(&state), e))?;
 
-    if matches!(form.role.as_str(), "banned" | "pending") {
+    if !state.roles.has_by_id(&role_id, "login") {
         delete_sessions_for_user(&state.pool, user_id)
+            .await
+            .map_err(|e| AppErrorResponse(Arc::clone(&state), e))?;
+        revoke_all_tokens_for_user(&state.pool, user_id)
             .await
             .map_err(|e| AppErrorResponse(Arc::clone(&state), e))?;
     }
 
-    let mut ctx = build_ctx(&state).await?;
+    let mut ctx = build_ctx(&state, &session).await?;
     get_user_ctx(&state.pool, &state.roles, &session, &mut ctx).await;
     ctx.insert("success", "User role updated.");
     render(&state.tera, "admin.html", &mut ctx, Instant::now())
@@ -233,15 +276,19 @@ pub async fn handle_issue_reset(
     headers:      HeaderMap,
     Form(form):   Form<ResetForm>,
 ) -> Result<Response, AppErrorResponse> {
+    if !csrf::valid(&session, &form.csrf_token) {
+        return Err(AppErrorResponse(Arc::clone(&state), AppError::Forbidden));
+    }
+
     let user_id = form.user_id.parse::<Uuid>()
         .map_err(|_| AppErrorResponse(Arc::clone(&state), AppError::BadRequest("Invalid user ID.".into())))?;
 
-    let base_url  = base_url_from_request(&headers);
+    let base_url  = base_url_from_headers(&headers);
     let reset_url = issue_password_reset(&state.pool, user_id, &base_url)
         .await
         .map_err(|e| AppErrorResponse(Arc::clone(&state), e))?;
 
-    let mut ctx = build_ctx(&state).await?;
+    let mut ctx = build_ctx(&state, &session).await?;
     get_user_ctx(&state.pool, &state.roles, &session, &mut ctx).await;
     ctx.insert("reset_url", &reset_url);
     render(&state.tera, "admin.html", &mut ctx, Instant::now())
@@ -254,6 +301,23 @@ pub async fn handle_create_client(
     State(state): State<Arc<AppState>>,
     Form(form):   Form<CreateClientForm>,
 ) -> Result<Response, AppErrorResponse> {
+    if !csrf::valid(&session, &form.csrf_token) {
+        return Err(AppErrorResponse(Arc::clone(&state), AppError::Forbidden));
+    }
+
+    if form.name.trim().is_empty() {
+        return admin_error(&state, &session, "App name cannot be empty.").await;
+    }
+
+    if !valid_redirect_uri(&form.redirect_uri) {
+        return admin_error(
+            &state,
+            &session,
+            "Redirect URI must be an absolute https URL (http is allowed only for localhost).",
+        )
+        .await;
+    }
+
     let id     = Uuid::new_v4();
     let secret = Uuid::new_v4().to_string();
 
@@ -271,7 +335,7 @@ pub async fn handle_create_client(
         .await
         .map_err(|e| AppErrorResponse(Arc::clone(&state), e))?;
 
-    let mut ctx = build_ctx(&state).await?;
+    let mut ctx = build_ctx(&state, &session).await?;
     get_user_ctx(&state.pool, &state.roles, &session, &mut ctx).await;
     ctx.insert("new_client_id",     &id.to_string());
     ctx.insert("new_client_secret", &secret);
@@ -281,9 +345,14 @@ pub async fn handle_create_client(
 }
 
 pub async fn handle_client_notification_settings(
+    session:      Session,
     State(state): State<Arc<AppState>>,
-    Form(form): Form<ClientNotificationSettingsForm>,
+    Form(form):   Form<ClientNotificationSettingsForm>,
 ) -> Result<Redirect, AppErrorResponse> {
+    if !csrf::valid(&session, &form.csrf_token) {
+        return Err(AppErrorResponse(Arc::clone(&state), AppError::Forbidden));
+    }
+
     let client_id = form.client_id.parse::<Uuid>()
         .map_err(|_| {
             AppErrorResponse(
@@ -297,13 +366,11 @@ pub async fn handle_client_notification_settings(
     let base_url = if base_url.is_empty() {
         None
     } else {
-        if !base_url.starts_with("https://")
-            && !base_url.starts_with("http://")
-        {
+        if !base_url.starts_with("https://") {
             return Err(AppErrorResponse(
                 Arc::clone(&state),
                 AppError::BadRequest(
-                    "Base URL must begin with http:// or https://".into(),
+                    "Base URL must begin with https://".into(),
                 ),
             ));
         }
@@ -347,6 +414,10 @@ pub async fn handle_delete_client(
     State(state): State<Arc<AppState>>,
     Form(form):   Form<DeleteClientForm>,
 ) -> Result<Response, AppErrorResponse> {
+    if !csrf::valid(&session, &form.csrf_token) {
+        return Err(AppErrorResponse(Arc::clone(&state), AppError::Forbidden));
+    }
+
     let client_id = form.client_id.parse::<Uuid>()
         .map_err(|_| AppErrorResponse(Arc::clone(&state), AppError::BadRequest("Invalid client ID.".into())))?;
 
@@ -354,7 +425,7 @@ pub async fn handle_delete_client(
         .await
         .map_err(|e| AppErrorResponse(Arc::clone(&state), e))?;
 
-    let mut ctx = build_ctx(&state).await?;
+    let mut ctx = build_ctx(&state, &session).await?;
     get_user_ctx(&state.pool, &state.roles, &session, &mut ctx).await;
     ctx.insert("success", "OAuth client deleted.");
     render(&state.tera, "admin.html", &mut ctx, Instant::now())
@@ -367,9 +438,28 @@ pub async fn handle_force_delete(
     State(state): State<Arc<AppState>>,
     Form(form):   Form<ForceDeleteForm>,
 ) -> Result<Response, AppErrorResponse> {
+    if !csrf::valid(&session, &form.csrf_token) {
+        return Err(AppErrorResponse(Arc::clone(&state), AppError::Forbidden));
+    }
+
     let secure  = !crate::cfg::CONFIG.general.dev;
     let user_id = form.user_id.parse::<Uuid>()
         .map_err(|_| AppErrorResponse(Arc::clone(&state), AppError::BadRequest("Invalid user ID.".into())))?;
+
+    let target = get_user_by_id(&state.pool, user_id)
+        .await
+        .map_err(|e| AppErrorResponse(Arc::clone(&state), e))?;
+
+    if let Some(target) = &target {
+        if state.roles.has_by_id(&target.role, "access_admin") {
+            let admins = count_admins(&state.pool)
+                .await
+                .map_err(|e| AppErrorResponse(Arc::clone(&state), e))?;
+            if admins <= 1 {
+                return admin_error(&state, &session, "Cannot delete the last administrator.").await;
+            }
+        }
+    }
 
     let deleted_role_id = state.roles.id_for_name("deleted")
         .ok_or_else(|| AppErrorResponse(Arc::clone(&state), AppError::Internal("RBAC: deleted role not found in cache.".into())))?;
@@ -399,7 +489,7 @@ pub async fn handle_force_delete(
         return Ok((clear_cookies(secure), Redirect::to("/auth/login")).into_response());
     }
 
-    let mut ctx = build_ctx(&state).await?;
+    let mut ctx = build_ctx(&state, &session).await?;
     get_user_ctx(&state.pool, &state.roles, &session, &mut ctx).await;
     ctx.insert("success", "User deleted.");
     render(&state.tera, "admin.html", &mut ctx, Instant::now())

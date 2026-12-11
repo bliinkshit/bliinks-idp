@@ -14,6 +14,8 @@ pub struct Config {
 pub struct Server {
     pub host: String,
     pub port: u16,
+    #[serde(default)]
+    pub public_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

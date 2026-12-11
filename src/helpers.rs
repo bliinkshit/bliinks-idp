@@ -22,7 +22,8 @@ pub async fn get_user_ctx(pool: &PgPool, roles: &RoleCache, session: &Session, c
         ctx.insert("auth_role",         &"");
         ctx.insert("auth_display_name", &Option::<String>::None);
         ctx.insert("auth_color",        &Option::<String>::None);
-                ctx.insert("unread_count", &0_i64);
+        ctx.insert("unread_count",      &0_i64);
+        ctx.insert("csrf_token",        &crate::csrf::token(session));
     };
 
     let Some(user_id_str) = session.get::<String>(USER_SESSION_KEY) else {
@@ -48,6 +49,7 @@ pub async fn get_user_ctx(pool: &PgPool, roles: &RoleCache, session: &Session, c
     ctx.insert("auth_display_name", &user.display_name);
     ctx.insert("auth_color",        &user.color);
     ctx.insert("unread_count", &unread_count);
+    ctx.insert("csrf_token",        &crate::csrf::token(session));
 }
 
 pub fn insert_user_ctx(ctx: &mut Context, user: &User, roles: &RoleCache) {
@@ -59,6 +61,10 @@ pub fn insert_user_ctx(ctx: &mut Context, user: &User, roles: &RoleCache) {
 }
 
 pub fn base_url_from_headers(headers: &HeaderMap) -> String {
+    if let Some(public_url) = crate::cfg::CONFIG.server.public_url.as_deref() {
+        return public_url.trim_end_matches('/').to_string();
+    }
+
     let host = headers
         .get("host")
         .and_then(|v| v.to_str().ok())
@@ -94,9 +100,28 @@ macro_rules! render_server_error {
     };
 }
 
+const COMMON_PASSWORDS: &[&str] = &[
+    "123456", "12345678", "123456789", "password", "password1", "qwerty",
+    "qwerty123", "letmein", "welcome", "admin", "admin123", "abc123",
+    "iloveyou", "monkey", "dragon", "football", "baseball", "sunshine",
+    "princess", "master", "login", "passw0rd", "starwars", "trustno1",
+];
+
 pub fn validate_password(password: &str, password_repeat: &str) -> Result<(), &'static str> {
-    if password.len() < 6 {
-        return Err("Password must be at least 6 characters.");
+    if password.len() < 12 {
+        return Err("Password must be at least 12 characters.");
+    }
+    if password.len() > 128 {
+        return Err("Password must be 128 characters or fewer.");
+    }
+    if !password.chars().any(|c| c.is_ascii_lowercase())
+        || !password.chars().any(|c| c.is_ascii_uppercase())
+        || !password.chars().any(|c| c.is_ascii_digit())
+    {
+        return Err("Password must include upper case, lower case and a digit.");
+    }
+    if COMMON_PASSWORDS.contains(&password.to_lowercase().as_str()) {
+        return Err("That password is too common.");
     }
     if password != password_repeat {
         return Err("Passwords do not match.");

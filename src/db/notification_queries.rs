@@ -31,8 +31,8 @@ pub async fn create_notification(
          WHERE u.id = $2
            AND u.deleted_at IS NULL
            AND c.notifications_enabled = TRUE
-           AND COALESCE(s.notifications_enabled, TRUE) = TRUE
-           AND COALESCE(p.enabled, TRUE) = TRUE
+           AND COALESCE(s.notifications_enabled, FALSE) = TRUE
+           AND COALESCE(p.enabled, FALSE) = TRUE
          ON CONFLICT (client_id, idempotency_key)
          DO UPDATE SET id = notifications.id
          RETURNING
@@ -187,7 +187,7 @@ pub async fn get_user_notifications_enabled(
                 FROM notification_user_settings
                 WHERE user_id = $1
             ),
-            TRUE
+            FALSE
         )",
     )
     .bind(user_id)
@@ -204,7 +204,7 @@ pub async fn list_notification_preferences(
         "SELECT
             c.id AS client_id,
             c.name AS app_name,
-            COALESCE(p.enabled, TRUE) AS enabled
+            COALESCE(p.enabled, FALSE) AS enabled
          FROM oauth_clients c
          LEFT JOIN notification_preferences p
            ON p.client_id = c.id

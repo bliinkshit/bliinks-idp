@@ -25,6 +25,9 @@
         <input type="hidden" name="scope"        value="{{ scope }}">
         <input type="hidden" name="state"        value="{{ state }}">
         <input type="hidden" name="action"       value="approve">
+        <input type="hidden" name="csrf_token"   value="{{ csrf_token }}">
+        <input type="hidden" name="code_challenge"        value="{{ code_challenge | default(value='') }}">
+        <input type="hidden" name="code_challenge_method" value="{{ code_challenge_method | default(value='') }}">
         <input type="submit" value="Approve">
     </form>
 
@@ -34,6 +37,9 @@
         <input type="hidden" name="scope"        value="{{ scope }}">
         <input type="hidden" name="state"        value="{{ state }}">
         <input type="hidden" name="action"       value="deny">
+        <input type="hidden" name="csrf_token"   value="{{ csrf_token }}">
+        <input type="hidden" name="code_challenge"        value="{{ code_challenge | default(value='') }}">
+        <input type="hidden" name="code_challenge_method" value="{{ code_challenge_method | default(value='') }}">
         <input type="submit" value="Deny">
     </form>
 </div>

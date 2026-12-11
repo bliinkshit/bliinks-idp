@@ -35,9 +35,9 @@ pub async fn get_user_by_username(
 ) -> Result<Option<User>, AppError> {
     sqlx::query_as::<_, User>(
         "SELECT id, username, password, role, display_name, color, avatar_updated_at, date_created, deleted_at
-         FROM users WHERE username ILIKE $1",
+         FROM users WHERE lower(username) = lower($1)",
     )
-    .bind(username)
+    .bind(username.trim())
     .fetch_optional(pool)
     .await
     .map_err(|e| AppError::Internal(e.to_string()))
@@ -222,27 +222,108 @@ pub async fn delete_user(
     user_id:         Uuid,
     deleted_role_id: Uuid,
 ) -> Result<(), AppError> {
-    let deleted_username = format!("deleted_{}", &user_id.to_string()[..12]);
-
     sqlx::query(
         "UPDATE users
          SET deleted_at        = NOW(),
              role              = $1,
-             username          = $2,
              password          = '',
              display_name      = NULL,
              color             = NULL,
              avatar_updated_at = NULL
-         WHERE id = $3",
+         WHERE id = $2",
     )
     .bind(deleted_role_id)
-    .bind(&deleted_username)
     .bind(user_id)
     .execute(pool)
     .await
     .map_err(|e| AppError::Internal(e.to_string()))?;
 
     Ok(())
+}
+
+pub async fn register_user(
+    pool:        &PgPool,
+    id:          Uuid,
+    username:    &str,
+    password:    &str,
+    role_id:     Uuid,
+    invite_code: Option<&str>,
+) -> Result<bool, AppError> {
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+
+    if let Some(code) = invite_code {
+        let redeemed = sqlx::query(
+            "UPDATE invites SET recipient_id = $1
+             WHERE code = $2 AND recipient_id IS NULL",
+        )
+        .bind(id)
+        .bind(code)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+
+        if redeemed.rows_affected() == 0 {
+            let _ = tx.rollback().await;
+            return Ok(false);
+        }
+    }
+
+    let inserted = sqlx::query(
+        "INSERT INTO users (id, username, password, role, color, date_created)
+         VALUES ($1, $2, $3, $4, NULL, NOW())
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(id)
+    .bind(username)
+    .bind(password)
+    .bind(role_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| AppError::Internal(e.to_string()))?;
+
+    if inserted.rows_affected() == 0 {
+        let _ = tx.rollback().await;
+        return Ok(false);
+    }
+
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+
+    Ok(true)
+}
+
+pub async fn count_admins(pool: &PgPool) -> Result<i64, AppError> {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*)
+         FROM users u
+         INNER JOIN role_permissions rp ON rp.role_id = u.role
+         INNER JOIN permissions p       ON p.id = rp.permission_id
+         WHERE p.name = 'access_admin' AND u.deleted_at IS NULL",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(|e| AppError::Internal(e.to_string()))
+}
+
+pub async fn consume_password_reset(
+    pool:       &PgPool,
+    token_hash: &str,
+) -> Result<Option<Uuid>, AppError> {
+    let row = sqlx::query_as::<_, (Uuid,)>(
+        "UPDATE password_resets SET used_at = NOW()
+         WHERE token_hash = $1 AND used_at IS NULL AND expires_at > NOW()
+         RETURNING user_id",
+    )
+    .bind(token_hash)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| AppError::Internal(e.to_string()))?;
+
+    Ok(row.map(|(user_id,)| user_id))
 }
 
 pub async fn create_invite(

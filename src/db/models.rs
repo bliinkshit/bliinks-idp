@@ -70,13 +70,15 @@ pub struct NotificationPreferenceWithApp {
 
 #[derive(Debug, Clone, FromRow)]
 pub struct OAuthAuthorizationCode {
-    pub code:         String,
-    pub client_id:    Uuid,
-    pub user_id:      Uuid,
-    pub redirect_uri: String,
-    pub scopes:       String,
-    pub expires_at:   DateTime<Utc>,
-    pub used_at:      Option<DateTime<Utc>>,
+    pub code:                  String,
+    pub client_id:             Uuid,
+    pub user_id:               Uuid,
+    pub redirect_uri:          String,
+    pub scopes:                String,
+    pub code_challenge:        Option<String>,
+    pub code_challenge_method: Option<String>,
+    pub expires_at:            DateTime<Utc>,
+    pub used_at:               Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, FromRow)]

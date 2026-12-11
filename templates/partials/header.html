@@ -21,7 +21,12 @@
                 </li>
                 <li class="{% if page == "settings" %}active{% endif %}"><a href="/settings">Settings</a></li>
                 <li class="{% if page == "security" %}active{% endif %}"><a href="/security">Security</a></li>
-                <li><a href="/auth/logout">Logout</a></li>
+                <li>
+                    <form action="/auth/logout" method="POST" style="display:inline">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token | default(value='') }}">
+                        <button type="submit" class="link-button">Logout</button>
+                    </form>
+                </li>
             {% else %}
                 <li class="{% if page == "login" %}active{% endif %}"><a href="/auth/login">Login</a></li>
                 <li class="{% if page == "register" %}active{% endif %}"><a href="/auth/register">Register</a></li>

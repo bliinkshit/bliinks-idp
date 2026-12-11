@@ -1,14 +1,19 @@
 // src/middleware.rs
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use axum::{
-    extract::{Request, State},
+    extract::{ConnectInfo, Request, State},
+    http::Method,
     middleware::Next,
     response::{IntoResponse, Redirect, Response},
 };
 use governor::middleware::StateInformationMiddleware;
 use tower_governor::{
-    governor::GovernorConfigBuilder, key_extractor::SmartIpKeyExtractor, GovernorLayer,
+    errors::GovernorError,
+    governor::GovernorConfigBuilder,
+    key_extractor::KeyExtractor,
+    GovernorLayer,
 };
 use tower_http::timeout::TimeoutLayer;
 use uuid::Uuid;
@@ -24,12 +29,42 @@ use crate::{
     AppState,
 };
 
-pub fn auth_rate_limiter() -> GovernorLayer<SmartIpKeyExtractor, StateInformationMiddleware> {
+#[derive(Clone, Copy)]
+pub struct PeerIpKeyExtractor;
+
+impl KeyExtractor for PeerIpKeyExtractor {
+    type Key = IpAddr;
+
+    fn extract<T>(&self, req: &axum::http::Request<T>) -> Result<Self::Key, GovernorError> {
+        let peer = req
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|info| info.0.ip());
+
+        match peer {
+            Some(ip) if ip.is_loopback() => {
+                if let Some(forwarded) = req
+                    .headers()
+                    .get("cf-connecting-ip")
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.trim().parse::<IpAddr>().ok())
+                {
+                    return Ok(forwarded);
+                }
+                Ok(ip)
+            }
+            Some(ip) => Ok(ip),
+            None => Err(GovernorError::UnableToExtractKey),
+        }
+    }
+}
+
+pub fn auth_rate_limiter() -> GovernorLayer<PeerIpKeyExtractor, StateInformationMiddleware> {
     let config = Arc::new(
         GovernorConfigBuilder::default()
             .per_second(2)
             .burst_size(5)
-            .key_extractor(SmartIpKeyExtractor)
+            .key_extractor(PeerIpKeyExtractor)
             .use_headers()
             .finish()
             .unwrap(),
@@ -37,12 +72,12 @@ pub fn auth_rate_limiter() -> GovernorLayer<SmartIpKeyExtractor, StateInformatio
     GovernorLayer { config }
 }
 
-pub fn api_rate_limiter() -> GovernorLayer<SmartIpKeyExtractor, StateInformationMiddleware> {
+pub fn api_rate_limiter() -> GovernorLayer<PeerIpKeyExtractor, StateInformationMiddleware> {
     let config = Arc::new(
         GovernorConfigBuilder::default()
             .per_second(10)
             .burst_size(30)
-            .key_extractor(SmartIpKeyExtractor)
+            .key_extractor(PeerIpKeyExtractor)
             .use_headers()
             .finish()
             .unwrap(),
@@ -50,7 +85,48 @@ pub fn api_rate_limiter() -> GovernorLayer<SmartIpKeyExtractor, StateInformation
     GovernorLayer { config }
 }
 
+pub async fn same_origin_guard(req: Request, next: Next) -> Response {
+    if matches!(
+        *req.method(),
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    ) {
+        let headers = req.headers();
+        let site = headers
+            .get("sec-fetch-site")
+            .and_then(|value| value.to_str().ok());
+
+        let allowed = match site {
+            Some(value) => value == "same-origin" || value == "none",
+            None => match headers
+                .get("origin")
+                .and_then(|value| value.to_str().ok())
+            {
+                Some(origin) => {
+                    let origin_host = origin
+                        .split_once("://")
+                        .map(|(_, rest)| rest.split('/').next().unwrap_or(""))
+                        .unwrap_or("");
+                    let host = headers
+                        .get("host")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or("");
+                    origin_host.eq_ignore_ascii_case(host)
+                }
+                None => true,
+            },
+        };
+
+        if !allowed {
+            return (axum::http::StatusCode::FORBIDDEN, "cross-site request rejected")
+                .into_response();
+        }
+    }
+
+    next.run(req).await
+}
+
 pub async fn security_headers(req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_string();
     let mut res = next.run(req).await;
     let h = res.headers_mut();
 
@@ -61,10 +137,15 @@ pub async fn security_headers(req: Request, next: Next) -> Response {
     h.insert("Permissions-Policy",      "geolocation=(), microphone=(), camera=()".parse().unwrap());
     h.insert(
         "Content-Security-Policy",
-        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:"
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'self'; object-src 'none'; frame-ancestors 'none'"
             .parse()
             .unwrap(),
     );
+
+    if !path.starts_with("/static") && !path.starts_with("/avatars") {
+        h.insert("Cache-Control", "no-store".parse().unwrap());
+        h.insert("Pragma",        "no-cache".parse().unwrap());
+    }
 
     if !cfg!(debug_assertions) {
         h.insert(

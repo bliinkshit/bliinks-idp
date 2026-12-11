@@ -1,5 +1,8 @@
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+use once_cell::sync::Lazy;
 
 use axum::{
     extract::{Path, State},
@@ -22,7 +25,7 @@ use crate::{
         mark_read as mark_notification_read,
         get_notification_for_user,
     },
-    oauth_queries::get_token,
+    oauth_queries::{get_token, user_has_client_token},
     queries::get_user_by_id,
 },
    oauth::{
@@ -72,13 +75,36 @@ pub struct NotificationResponse {
     pub expires_at: DateTime<Utc>,
 }
 
+static NOTIFICATION_RATE: Lazy<Mutex<HashMap<Uuid, (Instant, u32)>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+fn notification_allowed(client_id: Uuid) -> bool {
+    let Ok(mut limits) = NOTIFICATION_RATE.lock() else {
+        return false;
+    };
+    let now   = Instant::now();
+    let entry = limits.entry(client_id).or_insert((now, 0));
+    if now.duration_since(entry.0).as_secs() >= 60 {
+        *entry = (now, 0);
+    }
+    if entry.1 >= 60 {
+        return false;
+    }
+    entry.1 += 1;
+    true
+}
+
 impl From<NotificationWithApp> for NotificationResponse {
     fn from(notification: NotificationWithApp) -> Self {
-        let target_url = format!(
-            "{}{}",
-            notification.base_url.trim_end_matches('/'),
-            notification.target_path,
-        );
+        let target_url = if notification.base_url.starts_with("https://") {
+            format!(
+                "{}{}",
+                notification.base_url.trim_end_matches('/'),
+                notification.target_path,
+            )
+        } else {
+            "/notifications".to_string()
+        };
 
         Self {
             id: notification.id.to_string(),
@@ -525,6 +551,22 @@ pub async fn create_notification(
         );
     };
 
+    if !base_url.starts_with("https://") {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "app_not_configured",
+            "This application must use an https base URL.",
+        );
+    }
+
+    if !notification_allowed(client.id) {
+        return api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Too many notifications for this application.",
+        );
+    }
+
     let recipient_id = match payload.recipient_user_id.parse::<Uuid>() {
         Ok(id) => id,
         Err(_) => {
@@ -535,6 +577,24 @@ pub async fn create_notification(
             );
         }
     };
+
+    match user_has_client_token(&state.pool, recipient_id, client.id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return api_error(
+                StatusCode::FORBIDDEN,
+                "recipient_not_connected",
+                "The recipient has not authorized this application.",
+            )
+        }
+        Err(_) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "The recipient could not be checked.",
+            )
+        }
+    }
 
     let text = payload.text.trim();
     if text.is_empty() || text.chars().count() > 500 {

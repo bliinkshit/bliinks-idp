@@ -1,5 +1,6 @@
 // src/main.rs
 mod cfg;
+mod csrf;
 mod db;
 mod error;
 mod middleware;
@@ -112,7 +113,7 @@ async fn main() -> Result<(), AppError> {
  
 
     let protected_routes = Router::new()
-        .route("/auth/logout",            get(routes::auth::handle_logout))
+        .route("/auth/logout",            post(routes::auth::handle_logout))
         .route("/notifications",          get(routes::notifications::render_inbox),)
         .route("/settings",               get(routes::settings::render_settings).post(routes::settings::handle_profile))
         .route("/settings/avatar",        post(routes::settings::handle_upload))
@@ -161,12 +162,16 @@ async fn main() -> Result<(), AppError> {
         )
         .layer(middleware::api_rate_limiter());
 
+    let reset_routes = Router::new()
+        .route("/auth/reset", get(routes::auth::render_reset))
+        .route("/auth/reset", post(routes::auth::handle_reset))
+        .layer(middleware::auth_rate_limiter());
+
     let app = Router::new()
         .route("/",                 get(routes::index::render_index))
         .route("/auth",             get(routes::auth::render_redirect))
-        .route("/auth/reset",       get(routes::auth::render_reset))
-        .route("/auth/reset",       post(routes::auth::handle_reset))
         .route("/avatars/:user_id", get(routes::avatar::handle_serve))
+        .merge(reset_routes)
         .merge(guest_routes)
         .merge(protected_routes)
         .merge(admin_routes)
@@ -176,6 +181,7 @@ async fn main() -> Result<(), AppError> {
         .layer(DefaultBodyLimit::max(5 * 1024 * 1024))
         .layer(middleware::timeout_layer())
         .layer(axum_middleware::from_fn(middleware::security_headers))
+        .layer(axum_middleware::from_fn(middleware::same_origin_guard))
         .layer(axum_middleware::from_fn_with_state(state.clone(), inject_pool))
         .with_state(state);
 

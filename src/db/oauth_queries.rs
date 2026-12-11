@@ -116,25 +116,29 @@ pub async fn get_client_redirect_uris(
 }
 
 pub async fn create_authorization_code(
-    pool:         &PgPool,
-    code:         &str,
-    client_id:    Uuid,
-    user_id:      Uuid,
-    redirect_uri: &str,
-    scopes:       &str,
+    pool:                  &PgPool,
+    code:                  &str,
+    client_id:             Uuid,
+    user_id:               Uuid,
+    redirect_uri:          &str,
+    scopes:                &str,
+    code_challenge:        Option<&str>,
+    code_challenge_method: Option<&str>,
 ) -> Result<(), AppError> {
     let expires = Utc::now() + chrono::Duration::minutes(crate::oauth::token::AUTH_CODE_TTL_MINUTES);
 
     sqlx::query(
         "INSERT INTO oauth_authorization_codes
-             (code, client_id, user_id, redirect_uri, scopes, expires_at, used_at)
-         VALUES ($1, $2, $3, $4, $5, $6, NULL)",
+             (code, client_id, user_id, redirect_uri, scopes, code_challenge, code_challenge_method, expires_at, used_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL)",
     )
     .bind(code)
     .bind(client_id)
     .bind(user_id)
     .bind(redirect_uri)
     .bind(scopes)
+    .bind(code_challenge)
+    .bind(code_challenge_method)
     .bind(expires)
     .execute(pool)
     .await
@@ -147,27 +151,15 @@ pub async fn consume_authorization_code(
     pool: &PgPool,
     code: &str,
 ) -> Result<Option<OAuthAuthorizationCode>, AppError> {
-    let row = sqlx::query_as::<_, OAuthAuthorizationCode>(
-        "SELECT code, client_id, user_id, redirect_uri, scopes, expires_at, used_at
-         FROM oauth_authorization_codes
-         WHERE code = $1 AND used_at IS NULL AND expires_at > NOW()",
+    sqlx::query_as::<_, OAuthAuthorizationCode>(
+        "UPDATE oauth_authorization_codes SET used_at = NOW()
+         WHERE code = $1 AND used_at IS NULL AND expires_at > NOW()
+         RETURNING code, client_id, user_id, redirect_uri, scopes, code_challenge, code_challenge_method, expires_at, used_at",
     )
     .bind(code)
     .fetch_optional(pool)
     .await
-    .map_err(|e| AppError::Internal(e.to_string()))?;
-
-    if row.is_some() {
-        sqlx::query(
-            "UPDATE oauth_authorization_codes SET used_at = NOW() WHERE code = $1",
-        )
-        .bind(code)
-        .execute(pool)
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-    }
-
-    Ok(row)
+    .map_err(|e| AppError::Internal(e.to_string()))
 }
 
 pub async fn create_token(
@@ -224,6 +216,38 @@ pub async fn revoke_token(
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?;
     Ok(())
+}
+
+pub async fn revoke_token_for_client(
+    pool:       &PgPool,
+    token_hash: &str,
+    client_id:  Uuid,
+) -> Result<(), AppError> {
+    sqlx::query("DELETE FROM oauth_tokens WHERE token_hash = $1 AND client_id = $2")
+        .bind(token_hash)
+        .bind(client_id)
+        .execute(pool)
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+    Ok(())
+}
+
+pub async fn user_has_client_token(
+    pool:      &PgPool,
+    user_id:   Uuid,
+    client_id: Uuid,
+) -> Result<bool, AppError> {
+    let count = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM oauth_tokens
+         WHERE user_id = $1 AND client_id = $2 AND expires_at > NOW()",
+    )
+    .bind(user_id)
+    .bind(client_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| AppError::Internal(e.to_string()))?;
+
+    Ok(count > 0)
 }
 
 pub async fn revoke_tokens_for_user_and_client(

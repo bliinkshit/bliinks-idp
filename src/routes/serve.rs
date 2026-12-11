@@ -21,7 +21,13 @@ pub async fn static_or_error(
 
     if path != "/" && path.ends_with('/') {
         let trimmed = path.trim_end_matches('/');
-        return Redirect::permanent(trimmed).into_response();
+        if trimmed.starts_with('/')
+            && !trimmed.starts_with("//")
+            && !trimmed.contains('\\')
+            && !trimmed.contains("://")
+        {
+            return Redirect::permanent(trimmed).into_response();
+        }
     }
 
     match ServeDir::new("static").oneshot(req).await {

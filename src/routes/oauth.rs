@@ -5,21 +5,23 @@ use std::time::Instant;
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use axum::{
     extract::{Form, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     response::{Html, IntoResponse, Json, Redirect, Response},
 };
 use base64::Engine;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tera::Context;
 use uuid::Uuid;
 
 // internal
 use crate::{
+    csrf,
     db::{
         models::OAuthClient,
         oauth_queries::{
             consume_authorization_code, create_authorization_code, create_token, get_client,
-            get_client_redirect_uris, get_token, revoke_token,
+            get_client_redirect_uris, get_token, revoke_token_for_client,
         },
         queries::get_user_by_id,
     },
@@ -32,7 +34,7 @@ use crate::{
     routes::auth::{USER_SESSION_KEY, OAUTH_NEXT_KEY},
     session::Session,
     AppState,
-    helpers::get_user_ctx,
+    helpers::{get_user_ctx, base_url_from_headers},
 };
 
 fn oauth_error(error: &str, description: &str) -> Response {
@@ -107,13 +109,23 @@ async fn verify_client(
     Ok(client)
 }
 
+fn pkce_matches(verifier: &str, challenge: &str, method: &str) -> bool {
+    if method != "S256" || verifier.is_empty() || verifier.len() > 128 {
+        return false;
+    }
+    let digest = Sha256::digest(verifier.as_bytes());
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest) == challenge
+}
+
 #[derive(Deserialize)]
 pub struct AuthorizeQuery {
-    pub client_id:     String,
-    pub redirect_uri:  String,
-    pub response_type: String,
-    pub scope:         Option<String>,
-    pub state:         Option<String>,
+    pub client_id:             String,
+    pub redirect_uri:          String,
+    pub response_type:         String,
+    pub scope:                 Option<String>,
+    pub state:                 Option<String>,
+    pub code_challenge:        Option<String>,
+    pub code_challenge_method: Option<String>,
 }
 
 pub async fn render_authorize(
@@ -136,13 +148,35 @@ pub async fn render_authorize(
         if let Some(state_val) = &query.state {
             next.push_str(&format!("&state={}", urlencoding::encode(state_val)));
         }
+        if let Some(challenge) = &query.code_challenge {
+            next.push_str(&format!("&code_challenge={}", urlencoding::encode(challenge)));
+        }
+        if let Some(method) = &query.code_challenge_method {
+            next.push_str(&format!("&code_challenge_method={}", urlencoding::encode(method)));
+        }
         session.insert(OAUTH_NEXT_KEY, &next);
         session.save().await;
-        return Ok(Redirect::to("/auth/login").into_response());
+
+        let secure = !crate::cfg::CONFIG.general.dev;
+        let mut response = Redirect::to("/auth/login").into_response();
+        response
+            .headers_mut()
+            .append(header::SET_COOKIE, session.cookie_header(secure));
+        return Ok(response);
     }
 
     if query.response_type != "code" {
         return Ok(oauth_error("unsupported_response_type", "Only 'code' is supported."));
+    }
+
+    if let Some(method) = query.code_challenge_method.as_deref() {
+        if method != "S256" {
+            return Ok(redirect_with_error(
+                &query.redirect_uri,
+                "invalid_request",
+                query.state.as_deref(),
+            ));
+        }
     }
 
     let client_id = match query.client_id.parse::<Uuid>() {
@@ -189,6 +223,8 @@ pub async fn render_authorize(
     "has_notifications_read",
     &scopes.contains(scopes::NOTIFICATIONS_READ),
 );
+    ctx.insert("code_challenge",        &query.code_challenge);
+    ctx.insert("code_challenge_method", &query.code_challenge_method);
 
     get_user_ctx(&state.pool, &state.roles, &session, &mut ctx).await;
 
@@ -199,11 +235,14 @@ pub async fn render_authorize(
 
 #[derive(Deserialize)]
 pub struct AuthorizeForm {
-    pub client_id:    String,
-    pub redirect_uri: String,
-    pub scope:        String,
-    pub state:        Option<String>,
-    pub action:       String,
+    pub client_id:             String,
+    pub redirect_uri:          String,
+    pub scope:                 String,
+    pub state:                 Option<String>,
+    pub action:                String,
+    pub code_challenge:        Option<String>,
+    pub code_challenge_method: Option<String>,
+    pub csrf_token:            String,
 }
 
 pub async fn handle_authorize(
@@ -211,6 +250,10 @@ pub async fn handle_authorize(
     State(state): State<Arc<AppState>>,
     Form(form):   Form<AuthorizeForm>,
 ) -> Result<Response, AppErrorResponse> {
+    if !csrf::valid(&session, &form.csrf_token) {
+        return Ok((StatusCode::FORBIDDEN, "Forbidden").into_response());
+    }
+
     let user_id_str: String = match session.get(USER_SESSION_KEY) {
         Some(id) => id,
         None     => return Ok(Redirect::to("/auth/login").into_response()),
@@ -219,6 +262,19 @@ pub async fn handle_authorize(
     let user_id = match user_id_str.parse::<Uuid>() {
         Ok(id) => id,
         Err(_) => return Ok(Redirect::to("/auth/login").into_response()),
+    };
+
+    let user = get_user_by_id(&state.pool, user_id)
+        .await
+        .map_err(|e| AppErrorResponse(Arc::clone(&state), e))?;
+
+    let user = match user {
+        Some(u)
+            if !u.is_deleted() && state.roles.has_by_id(&u.role, "login") =>
+        {
+            u
+        }
+        _ => return Ok(Redirect::to("/auth/login").into_response()),
     };
 
     if form.action != "approve" {
@@ -242,6 +298,12 @@ pub async fn handle_authorize(
         return Ok(oauth_error("invalid_request", "redirect_uri not registered for this client."));
     }
 
+    if let Some(method) = form.code_challenge_method.as_deref() {
+        if method != "S256" {
+            return Ok(oauth_error("invalid_request", "Only S256 PKCE is supported."));
+        }
+    }
+
     let scopes = scopes::parse(&form.scope);
 
     if !scopes.contains(scopes::OPENID) {
@@ -258,9 +320,11 @@ pub async fn handle_authorize(
         &state.pool,
         &code,
         client_id,
-        user_id,
+        user.id,
         &form.redirect_uri,
         &scopes::serialize(&scopes),
+        form.code_challenge.as_deref(),
+        form.code_challenge_method.as_deref(),
     )
     .await
     .map_err(|e| AppErrorResponse(Arc::clone(&state), e))?;
@@ -281,6 +345,7 @@ pub struct TokenForm {
     pub client_id:     Option<String>,
     pub client_secret: Option<String>,
     pub refresh_token: Option<String>,
+    pub code_verifier: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -338,6 +403,20 @@ async fn handle_token_auth_code(
         return oauth_error("invalid_grant", "Code was not issued for this client or redirect_uri.");
     }
 
+    if let Some(challenge) = auth_code.code_challenge.as_deref() {
+        let method = auth_code.code_challenge_method.as_deref().unwrap_or("S256");
+        let verifier = form.code_verifier.as_deref().unwrap_or("");
+        if !pkce_matches(verifier, challenge, method) {
+            return oauth_error("invalid_grant", "PKCE verification failed.");
+        }
+    }
+
+    match get_user_by_id(&state.pool, auth_code.user_id).await {
+        Ok(Some(user))
+            if !user.is_deleted() && state.roles.has_by_id(&user.role, "login") => {}
+        _ => return oauth_error("invalid_grant", "The account is no longer active."),
+    }
+
     issue_token_pair(state, client_id, auth_code.user_id, &auth_code.scopes).await
 }
 
@@ -359,7 +438,16 @@ async fn handle_token_refresh(
         return oauth_error("invalid_grant", "Token was not issued for this client.");
     }
 
-    if revoke_token(&state.pool, &stored.token_hash).await.is_err() {
+    match get_user_by_id(&state.pool, stored.user_id).await {
+        Ok(Some(user))
+            if !user.is_deleted() && state.roles.has_by_id(&user.role, "login") => {}
+        _ => return oauth_error("invalid_grant", "The account is no longer active."),
+    }
+
+    if revoke_token_for_client(&state.pool, &stored.token_hash, client_id)
+        .await
+        .is_err()
+    {
         return oauth_error("server_error", "Failed to rotate refresh token.");
     }
 
@@ -415,11 +503,12 @@ pub async fn handle_revoke(
         return oauth_error("invalid_client", "Missing client credentials.");
     };
 
-    if let Err(res) = verify_client(&state.pool, &client_id, &client_secret).await {
-        return res;
-    }
+    let client = match verify_client(&state.pool, &client_id, &client_secret).await {
+        Ok(client) => client,
+        Err(res)   => return res,
+    };
 
-    let _ = revoke_token(&state.pool, &token::hash(&form.token)).await;
+    let _ = revoke_token_for_client(&state.pool, &token::hash(&form.token), client.id).await;
 
     StatusCode::OK.into_response()
 }
@@ -427,15 +516,18 @@ pub async fn handle_revoke(
 #[derive(Serialize)]
 pub struct UserinfoResponse {
     pub sub:          String,
-    pub username:     String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username:     Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub color:        Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub picture:      Option<String>,
-    pub date_created: String,
-    pub role:         String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub date_created: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role:         Option<String>,
 }
 
 pub async fn handle_userinfo(
@@ -467,20 +559,19 @@ pub async fn handle_userinfo(
         }))).into_response(),
     };
 
-    if user.is_deleted() {
+    if user.is_deleted() || !state.roles.has_by_id(&user.role, "login") {
         return (StatusCode::GONE, Json(serde_json::json!({
             "error":             "user_deleted",
-            "error_description": "This account has been deleted.",
+            "error_description": "This account is no longer active.",
         }))).into_response();
     }
 
     let has_profile = scopes::contains(&stored.scopes, scopes::PROFILE);
 
     let picture = if has_profile && user.avatar_updated_at.is_some() {
-        let host   = headers.get("host").and_then(|v| v.to_str().ok()).unwrap_or("localhost");
-        let scheme = headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()).unwrap_or("http");
-        let ts     = user.avatar_updated_at.map(|t| t.timestamp_millis().to_string()).unwrap_or_default();
-        Some(format!("{}://{}/avatars/{}?v={}", scheme, host, user.id, ts))
+        let base = base_url_from_headers(&headers);
+        let ts   = user.avatar_updated_at.map(|t| t.timestamp_millis().to_string()).unwrap_or_default();
+        Some(format!("{}/avatars/{}?v={}", base, user.id, ts))
     } else {
         None
     };
@@ -489,12 +580,12 @@ pub async fn handle_userinfo(
 
     Json(UserinfoResponse {
         sub:          user.id.to_string(),
-        username:     user.username,
+        username:     if has_profile { Some(user.username) } else { None },
         display_name: if has_profile { user.display_name } else { None },
         color:        if has_profile { user.color } else { None },
         picture,
-        date_created: user.date_created.to_rfc3339(),
-        role:         role_name,
+        date_created: if has_profile { Some(user.date_created.to_rfc3339()) } else { None },
+        role:         if has_profile { Some(role_name) } else { None },
     })
     .into_response()
 }

@@ -43,7 +43,12 @@ impl AppError {
     }
 
     pub fn message(&self) -> String {
-        self.to_string()
+        match self {
+            AppError::NotFound      => "Not found".to_string(),
+            AppError::Forbidden     => "Forbidden".to_string(),
+            AppError::BadRequest(m) => m.clone(),
+            _                       => "Internal server error".to_string(),
+        }
     }
 }
 
@@ -59,6 +64,10 @@ impl IntoResponse for AppErrorResponse {
     fn into_response(self) -> Response {
         let AppErrorResponse(state, err) = self;
         let status = err.status();
+
+        if status.is_server_error() {
+            tracing::error!("request failed: {}", err);
+        }
 
         let mut ctx = Context::new();
         ctx.insert("code",  &status.as_u16());

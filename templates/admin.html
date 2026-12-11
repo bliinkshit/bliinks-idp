@@ -34,11 +34,13 @@
             <td>{{ user.date_created | date(format="%b %d %Y") }}</td>
             <td>
                 <form action="/admin/role" method="POST">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                     <input type="hidden" name="user_id" value="{{ user.id }}">
                     <input type="hidden" name="role" value="member">
                     <input type="submit" value="Approve">
                 </form>
                 <form action="/admin/delete" method="POST">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                     <input type="hidden" name="user_id" value="{{ user.id }}">
                     <input type="submit" value="Force Delete">
                 </form>
@@ -72,27 +74,32 @@
             <td>
                 {% if user.role == "admin" %}
                 <form action="/admin/role" method="POST">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                     <input type="hidden" name="user_id" value="{{ user.id }}">
                     <input type="hidden" name="role" value="member">
                     <input type="submit" value="Revoke Admin">
                 </form>
                 {% else %}
                 <form action="/admin/role" method="POST">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                     <input type="hidden" name="user_id" value="{{ user.id }}">
                     <input type="hidden" name="role" value="admin">
                     <input type="submit" value="Make Admin">
                 </form>
                 {% endif %}
                 <form action="/admin/role" method="POST">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                     <input type="hidden" name="user_id" value="{{ user.id }}">
                     <input type="hidden" name="role" value="banned">
                     <input type="submit" value="Ban">
                 </form>
                 <form action="/admin/reset" method="POST">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                     <input type="hidden" name="user_id" value="{{ user.id }}">
                     <input type="submit" value="Issue Reset Link">
                 </form>
                 <form action="/admin/delete" method="POST">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                     <input type="hidden" name="user_id" value="{{ user.id }}">
                     <input type="submit" value="Force Delete">
                 </form>
@@ -120,11 +127,13 @@
             <td>{{ user.date_created | date(format="%b %d %Y") }}</td>
             <td>
                 <form action="/admin/role" method="POST">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                     <input type="hidden" name="user_id" value="{{ user.id }}">
                     <input type="hidden" name="role" value="member">
                     <input type="submit" value="Unban">
                 </form>
                 <form action="/admin/delete" method="POST">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                     <input type="hidden" name="user_id" value="{{ user.id }}">
                     <input type="submit" value="Force Delete">
                 </form>
@@ -159,6 +168,7 @@
     <h2>OAuth Clients</h2>
     <h3>Register New Client</h3>
     <form action="/admin/clients/create" method="POST">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <input type="text"   name="name"         placeholder="App name" required>
         <input type="text"   name="redirect_uri"  placeholder="Redirect URI" required>
         <input type="submit" value="Create Client">
@@ -180,6 +190,7 @@
             <td>{{ client.created_at }}</td>
             <td>
   <form action="/admin/clients/notifications" method="POST">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <input
       type="hidden"
       name="client_id"
@@ -207,6 +218,7 @@
 </td>
             <td>
                 <form action="/admin/clients/delete" method="POST">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                     <input type="hidden" name="client_id" value="{{ client.id }}">
                     <input type="submit" value="Delete">
                 </form>

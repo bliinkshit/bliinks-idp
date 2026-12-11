@@ -45,7 +45,8 @@ use crate::{
 
 const AVATAR_SIZE:          u16   = 128;
 const MAX_UPLOAD_BYTES:     usize = 5 * 1024 * 1024;
-const MAX_SOURCE_DIM:       u32   = 8000;
+const MAX_SOURCE_DIM:       u32   = 4096;
+const MAX_SOURCE_PIXELS:    u64   = 16_777_216;
 const GIF_MAX_FRAMES:       usize = 200;
 const MAX_DISPLAY_NAME_LEN: usize = 64;
 
@@ -396,7 +397,10 @@ fn process_gif(data: &[u8]) -> Result<Vec<u8>, AppError> {
     let src_w = decoder.width()  as u32;
     let src_h = decoder.height() as u32;
 
-    if src_w > MAX_SOURCE_DIM || src_h > MAX_SOURCE_DIM {
+    if src_w > MAX_SOURCE_DIM
+        || src_h > MAX_SOURCE_DIM
+        || (src_w as u64 * src_h as u64) > MAX_SOURCE_PIXELS
+    {
         return Err(AppError::BadRequest(format!("GIF too large (max {MAX_SOURCE_DIM}px per side)")));
     }
 
@@ -445,12 +449,23 @@ fn process_gif(data: &[u8]) -> Result<Vec<u8>, AppError> {
 }
 
 fn process_static(data: &[u8]) -> Result<Vec<u8>, AppError> {
-    let img = image::load_from_memory(data)
+    let reader = image::ImageReader::new(Cursor::new(data))
+        .with_guessed_format()
         .map_err(|e| AppError::BadRequest(format!("invalid image: {e}")))?;
 
-    if img.width() > MAX_SOURCE_DIM || img.height() > MAX_SOURCE_DIM {
+    let (w, h) = reader
+        .into_dimensions()
+        .map_err(|e| AppError::BadRequest(format!("invalid image: {e}")))?;
+
+    if w > MAX_SOURCE_DIM
+        || h > MAX_SOURCE_DIM
+        || (w as u64 * h as u64) > MAX_SOURCE_PIXELS
+    {
         return Err(AppError::BadRequest(format!("image too large (max {MAX_SOURCE_DIM}px per side)")));
     }
+
+    let img = image::load_from_memory(data)
+        .map_err(|e| AppError::BadRequest(format!("invalid image: {e}")))?;
 
     let (w, h)  = (img.width(), img.height());
     let side    = w.min(h);

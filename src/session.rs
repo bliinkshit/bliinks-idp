@@ -5,6 +5,7 @@ use axum::{
     response::{AppendHeaders, IntoResponse, Response},
 };
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use std::collections::HashMap;
 use tracing::{info, warn};
@@ -34,6 +35,14 @@ fn now_unix() -> i64 {
         .as_secs() as i64
 }
 
+fn hash_id(id: &str) -> String {
+    hex::encode(Sha256::digest(id.as_bytes()))
+}
+
+fn fingerprint(id: &str) -> &str {
+    if id.len() > 12 { &id[..12] } else { id }
+}
+
 impl Session {
     pub async fn load_or_create(
         pool:     &PgPool,
@@ -41,33 +50,33 @@ impl Session {
         remember: bool,
     ) -> Self {
         if let Some(id) = sid {
-            if let Ok(Some(row)) = sqlx::query_as::<_, (String, String, Option<Uuid>, i64)>(
-                "SELECT id, data, user_id, expires_at
+            if let Ok(Some(row)) = sqlx::query_as::<_, (String, Option<Uuid>, i64)>(
+                "SELECT data, user_id, expires_at
                  FROM sessions
                  WHERE id = $1 AND expires_at > $2"
             )
-            .bind(id)
+            .bind(hash_id(id))
             .bind(now_unix())
             .fetch_optional(pool)
             .await
             {
-                let data = serde_json::from_str::<HashMap<String, Value>>(&row.1)
+                let data = serde_json::from_str::<HashMap<String, Value>>(&row.0)
                     .unwrap_or_default();
 
-                info!("loaded session {}", row.0);
+                info!("loaded session {}", fingerprint(id));
 
                 let mut session = Self {
-                    id:      row.0,
+                    id:      id.to_string(),
                     data,
                     remember,
-                    user_id: row.2,
+                    user_id: row.1,
                     pool:    pool.clone(),
                     is_new:  false,
                     dirty:   false,
                 };
 
                 if remember {
-                    let expires_at = row.3;
+                    let expires_at = row.2;
                     let remaining  = expires_at - now_unix();
 
                     let refresh_when_less_than =
@@ -85,7 +94,7 @@ impl Session {
 
         let id = Uuid::new_v4().to_string();
 
-        info!("creating new session {}", id);
+        info!("creating new session {}", fingerprint(&id));
 
         Self {
             id,
@@ -127,7 +136,7 @@ impl Session {
 
         info!(
             "saving session {} remember={} expires={}",
-            self.id,
+            fingerprint(&self.id),
             self.remember,
             expires
         );
@@ -140,14 +149,14 @@ impl Session {
                 user_id    = EXCLUDED.user_id,
                 expires_at = EXCLUDED.expires_at",
         )
-        .bind(&self.id)
+        .bind(hash_id(&self.id))
         .bind(&data)
         .bind(&self.user_id)
         .bind(expires)
         .execute(&self.pool)
         .await
         {
-            warn!("failed to save session {}: {}", self.id, e);
+            warn!("failed to save session {}: {}", fingerprint(&self.id), e);
         }
     }
 
@@ -158,11 +167,11 @@ impl Session {
         self.dirty  = true;
 
         if let Err(e) = sqlx::query("DELETE FROM sessions WHERE id = $1")
-            .bind(&old_id)
+            .bind(hash_id(&old_id))
             .execute(&self.pool)
             .await
         {
-            warn!("failed to delete old session {}: {}", old_id, e);
+            warn!("failed to delete old session {}: {}", fingerprint(&old_id), e);
         }
 
         self.save().await;
@@ -170,18 +179,19 @@ impl Session {
 
     pub async fn destroy(&self) {
         if let Err(e) = sqlx::query("DELETE FROM sessions WHERE id = $1")
-            .bind(&self.id)
+            .bind(hash_id(&self.id))
             .execute(&self.pool)
             .await
         {
-            warn!("failed to destroy session {}: {}", self.id, e);
+            warn!("failed to destroy session {}: {}", fingerprint(&self.id), e);
         }
     }
 
     pub fn cookie_header(&self, secure: bool) -> HeaderValue {
         let secure_flag = if secure { "; Secure" } else { "" };
+        let max_age     = if self.remember { REMEMBER_TTL_SECS } else { SESSION_TTL_SECS };
         let val = format!(
-            "{}={}; HttpOnly; SameSite=Lax; Path=/{secure_flag}",
+            "{}={}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}{secure_flag}",
             COOKIE_NAME, self.id
         );
         HeaderValue::from_str(&val).unwrap()
